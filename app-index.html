@@ -1,0 +1,440 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Notas a Mí Mismo - App Móvil</title>
+    <!-- Carga de Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Carga de la fuente Inter -->
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700&display=swap" rel="stylesheet">
+    <style>
+        :root {
+            --primary-color: #4F46E5; /* Indigo */
+            --secondary-color: #10B981; /* Emerald */
+        }
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #F8FAFC; /* Slate-50 */
+        }
+        /* Estilo para simular un ambiente móvil */
+        #app-container {
+            max-width: 420px; /* Ancho típico de un celular grande */
+            min-height: 100vh;
+            margin: 0 auto;
+            box-shadow: 0 0 25px rgba(0, 0, 0, 0.1);
+            background-color: white;
+            display: flex;
+            flex-direction: column;
+        }
+        /* Estilos de botones primarios */
+        .btn-primary {
+            background-color: var(--primary-color);
+            transition: background-color 0.3s, transform 0.1s;
+        }
+        .btn-primary:hover {
+            background-color: #4338CA;
+        }
+        .btn-primary:active {
+            transform: scale(0.98);
+        }
+        /* Estilo para la "notificación" (nueva nota) */
+        .note-card.new {
+            animation: pulse-border 1.5s ease-out 3;
+        }
+        @keyframes pulse-border {
+            0% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.4); }
+            70% { box-shadow: 0 0 0 10px rgba(16, 185, 129, 0); }
+            100% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }
+        }
+    </style>
+    <!-- Firebase Imports -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged, createUserWithEmailAndPassword, signInWithEmailAndPassword, signOut } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, doc, addDoc, onSnapshot, collection, query, orderBy, serverTimestamp, setLogLevel, deleteDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // --- GLOBAL VARIABLES & INITIALIZATION ---
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+        const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+        let app;
+        let db;
+        let auth;
+        let userId = null;
+
+        // Set Firebase Log Level to Debug for development/debugging
+        setLogLevel('debug');
+        
+        // --- UI ELEMENTS ---
+        const authScreen = document.getElementById('auth-screen');
+        const mainScreen = document.getElementById('main-screen');
+        const messageBox = document.getElementById('message-box');
+        const notesList = document.getElementById('notes-list');
+        const authForm = document.getElementById('auth-form');
+        const authToggleLink = document.getElementById('auth-toggle-link');
+        const authTitle = document.getElementById('auth-title');
+        const emailInput = document.getElementById('email-input');
+        const passwordInput = document.getElementById('password-input');
+        const authButton = document.getElementById('auth-button');
+        const userIdDisplay = document.getElementById('user-id-display');
+        const noteInput = document.getElementById('note-input');
+        const sendNoteButton = document.getElementById('send-note-button');
+
+        let isRegisterMode = false;
+        let unsubscribeNotes = null;
+
+        // --- HELPER FUNCTIONS ---
+
+        function showMessage(text, isError = false) {
+            const messageBox = document.getElementById('message-box');
+            messageBox.textContent = text;
+            messageBox.className = `p-3 text-sm rounded-lg mt-4 transition-all duration-300 ${isError ? 'bg-red-100 text-red-700' : 'bg-green-100 text-green-700'}`;
+            messageBox.style.opacity = '1';
+
+            setTimeout(() => {
+                messageBox.style.opacity = '0';
+                setTimeout(() => {
+                    messageBox.textContent = '';
+                    messageBox.className = 'opacity-0';
+                }, 300);
+            }, 5000);
+        }
+
+        // --- FIREBASE INITIALIZATION & AUTHENTICATION ---
+
+        async function initFirebase() {
+            if (!firebaseConfig) {
+                showMessage("Error: Configuración de Firebase no encontrada.", true);
+                return;
+            }
+            try {
+                app = initializeApp(firebaseConfig);
+                auth = getAuth(app);
+                db = getFirestore(app);
+
+                // Initial sign-in logic using provided tokens or anonymous sign-in
+                if (initialAuthToken) {
+                    await signInWithCustomToken(auth, initialAuthToken);
+                } else {
+                    await signInAnonymously(auth);
+                }
+            } catch (error) {
+                console.error("Firebase initialization or auth failed:", error);
+                showMessage(`Error al iniciar Firebase: ${error.message}`, true);
+            }
+        }
+
+        function setupAuthObserver() {
+            onAuthStateChanged(auth, (user) => {
+                if (user) {
+                    // User is signed in
+                    userId = user.uid;
+                    userIdDisplay.textContent = `ID de Usuario: ${userId}`;
+                    authScreen.classList.add('hidden');
+                    mainScreen.classList.remove('hidden');
+                    startListeningForNotes();
+                } else {
+                    // User is signed out
+                    userId = null;
+                    mainScreen.classList.add('hidden');
+                    authScreen.classList.remove('hidden');
+                    if (unsubscribeNotes) {
+                        unsubscribeNotes();
+                        unsubscribeNotes = null;
+                    }
+                    notesList.innerHTML = '';
+                }
+            });
+        }
+
+        function toggleAuthMode() {
+            isRegisterMode = !isRegisterMode;
+            if (isRegisterMode) {
+                authTitle.textContent = 'Registro Nuevo Usuario';
+                authButton.textContent = 'Registrarse';
+                authToggleLink.textContent = '¿Ya tienes cuenta? Inicia Sesión';
+            } else {
+                authTitle.textContent = 'Inicio de Sesión';
+                authButton.textContent = 'Entrar';
+                authToggleLink.textContent = '¿No tienes cuenta? Regístrate';
+            }
+            authForm.reset();
+            messageBox.textContent = '';
+        }
+
+        async function handleAuth(event) {
+            event.preventDefault();
+            const email = emailInput.value.trim();
+            const password = passwordInput.value.trim();
+
+            if (!email || password.length < 6) {
+                showMessage("Por favor, introduce un email válido y una contraseña de al menos 6 caracteres.", true);
+                return;
+            }
+
+            try {
+                authButton.disabled = true;
+                authButton.textContent = isRegisterMode ? 'Registrando...' : 'Iniciando...';
+                
+                if (isRegisterMode) {
+                    await createUserWithEmailAndPassword(auth, email, password);
+                    showMessage("Registro exitoso. ¡Bienvenido!", false);
+                } else {
+                    await signInWithEmailAndPassword(auth, email, password);
+                    showMessage("Inicio de sesión exitoso.", false);
+                }
+            } catch (error) {
+                console.error("Auth error:", error);
+                let errorMessage = "Ocurrió un error de autenticación.";
+                if (error.code === 'auth/email-already-in-use') {
+                    errorMessage = "Este email ya está registrado.";
+                } else if (error.code === 'auth/invalid-credential' || error.code === 'auth/user-not-found') {
+                    errorMessage = "Credenciales incorrectas (Email o contraseña).";
+                } else if (error.code === 'auth/weak-password') {
+                    errorMessage = "Contraseña demasiado débil.";
+                }
+                showMessage(errorMessage, true);
+            } finally {
+                authButton.disabled = false;
+                authButton.textContent = isRegisterMode ? 'Registrarse' : 'Entrar';
+            }
+        }
+
+        async function handleSignOut() {
+            try {
+                await signOut(auth);
+                showMessage("Sesión cerrada correctamente.", false);
+            } catch (error) {
+                console.error("Sign out error:", error);
+                showMessage(`Error al cerrar sesión: ${error.message}`, true);
+            }
+        }
+
+        // --- FIRESTORE DATA HANDLING ---
+
+        function getNotesCollectionRef() {
+            if (!db || !userId) return null;
+            // Path: /artifacts/{appId}/users/{userId}/self_notes
+            return collection(db, 'artifacts', appId, 'users', userId, 'self_notes');
+        }
+
+        async function saveNote() {
+            const noteText = noteInput.value.trim();
+            if (!noteText) return;
+
+            const notesRef = getNotesCollectionRef();
+            if (!notesRef) return;
+            
+            sendNoteButton.disabled = true;
+            sendNoteButton.innerHTML = `
+                <svg class="animate-spin h-5 w-5 text-white" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                    <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                    <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                </svg>`;
+
+            try {
+                await addDoc(notesRef, {
+                    text: noteText,
+                    timestamp: serverTimestamp(),
+                });
+                noteInput.value = '';
+                // Optional: Scroll to top to see the notification effect
+                document.getElementById('notes-list').scrollTop = 0; 
+                showMessage("Nota enviada (¡Auto-Notificación!).", false);
+            } catch (error) {
+                console.error("Error saving note:", error);
+                showMessage(`Error al guardar la nota: ${error.message}`, true);
+            } finally {
+                sendNoteButton.disabled = false;
+                sendNoteButton.innerHTML = `
+                    <svg class="w-6 h-6 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"></path>
+                    </svg>`;
+            }
+        }
+
+        async function deleteNote(id) {
+            const notesRef = getNotesCollectionRef();
+            if (!notesRef) return;
+            
+            // Reemplazo de alert() y confirm() con un modal/confirmación simulada
+            if (!window.confirm(`¿Estás seguro de que quieres eliminar esta nota?`)) {
+                return;
+            }
+
+            try {
+                await deleteDoc(doc(notesRef, id));
+                showMessage("Nota eliminada.", false);
+            } catch (error) {
+                console.error("Error deleting note:", error);
+                showMessage(`Error al eliminar la nota: ${error.message}`, true);
+            }
+        }
+
+
+        function startListeningForNotes() {
+            const notesRef = getNotesCollectionRef();
+            if (!notesRef) return;
+
+            // Query: collection, ordered by timestamp descending
+            const q = query(notesRef, orderBy('timestamp', 'desc'));
+
+            // Stop previous listener if exists
+            if (unsubscribeNotes) {
+                unsubscribeNotes();
+            }
+
+            // Start new listener
+            unsubscribeNotes = onSnapshot(q, (snapshot) => {
+                notesList.innerHTML = ''; // Clear the list
+
+                let isFirstNote = true; // Flag to identify the newest note
+
+                if (snapshot.empty) {
+                    notesList.innerHTML = '<p class="text-gray-500 text-center p-4">Aún no hay notas. ¡Escribe la primera!</p>';
+                    return;
+                }
+
+                snapshot.forEach(docSnapshot => {
+                    const note = docSnapshot.data();
+                    const noteId = docSnapshot.id;
+                    const date = note.timestamp ? new Date(note.timestamp.toDate()).toLocaleString('es-ES', { dateStyle: 'short', timeStyle: 'short' }) : 'Pendiente';
+
+                    const noteElement = document.createElement('div');
+                    
+                    // Add 'new' class to the newest note for the pulse effect (notification simulation)
+                    // The 'new' class is only applied if the note was created very recently (within the last 3 seconds), 
+                    // which is hard to determine reliably, so we apply it only to the newest one on the first load/update 
+                    // to ensure the effect is visible after sending.
+                    const isNewest = isFirstNote && (Date.now() - (note.timestamp?.toMillis() || 0) < 30000); 
+
+                    noteElement.className = `note-card bg-white p-4 rounded-xl shadow-lg border-l-4 border-indigo-400 mb-4 ${isNewest ? 'new border-l-secondary-color' : 'border-l-indigo-400'}`;
+                    noteElement.innerHTML = `
+                        <p class="text-gray-800 text-base whitespace-pre-wrap">${note.text}</p>
+                        <div class="flex justify-between items-center mt-3 text-xs text-gray-500">
+                            <span>${date}</span>
+                            <button data-id="${noteId}" class="delete-btn text-red-500 hover:text-red-700 font-medium transition-colors">
+                                Eliminar
+                            </button>
+                        </div>
+                    `;
+
+                    notesList.appendChild(noteElement);
+                    isFirstNote = false; // The first note is processed
+                });
+
+                 // Attach event listeners for delete buttons
+                document.querySelectorAll('.delete-btn').forEach(button => {
+                    button.addEventListener('click', (e) => {
+                        const id = e.target.getAttribute('data-id');
+                        deleteNote(id);
+                    });
+                });
+            }, (error) => {
+                console.error("Error listening for notes:", error);
+                showMessage(`Error de conexión con la base de datos: ${error.message}`, true);
+            });
+        }
+
+
+        // --- EVENT LISTENERS & STARTUP ---
+        window.addEventListener('load', () => {
+            initFirebase();
+            setupAuthObserver();
+        });
+
+        authToggleLink.addEventListener('click', (e) => {
+            e.preventDefault();
+            toggleAuthMode();
+        });
+
+        authForm.addEventListener('submit', handleAuth);
+        document.getElementById('logout-btn').addEventListener('click', handleSignOut);
+        sendNoteButton.addEventListener('click', saveNote);
+        noteInput.addEventListener('keypress', (e) => {
+            // Submit on Enter key (without Shift)
+            if (e.key === 'Enter' && !e.shiftKey) {
+                e.preventDefault();
+                saveNote();
+            }
+        });
+
+    </script>
+</head>
+<body>
+    <div id="app-container">
+        <!-- HEADER MÓVIL -->
+        <header class="p-4 bg-white border-b border-gray-200 sticky top-0 z-10 flex justify-between items-center shadow-sm">
+            <h1 class="text-2xl font-bold text-gray-800">
+                Auto-Notif App
+            </h1>
+            <!-- Logout button is hidden in the header for mobile and shown next to ID -->
+        </header>
+
+        <!-- PANTALLA DE AUTENTICACIÓN -->
+        <div id="auth-screen" class="p-6 flex-grow flex items-center justify-center">
+            <div class="w-full max-w-sm">
+                <div class="bg-white p-6 rounded-2xl shadow-xl border border-gray-100">
+                    <h2 id="auth-title" class="text-2xl font-extrabold text-gray-900 mb-6 text-center">
+                        Inicio de Sesión
+                    </h2>
+                    <form id="auth-form" class="space-y-4">
+                        <div>
+                            <label for="email-input" class="block text-sm font-medium text-gray-700">Email</label>
+                            <input type="email" id="email-input" required class="mt-1 block w-full px-4 py-3 border border-gray-300 rounded-xl shadow-sm focus:ring-primary-color focus:border-primary-color transition duration-150" placeholder="tu@email.com">
+                        </div>
+                        <div>
+                            <label for="password-input" class="block text-sm font-medium text-gray-700">Contraseña</label>
+                            <input type="password" id="password-input" required minlength="6" class="mt-1 block w-full px-4 py-3 border border-gray-300 rounded-xl shadow-sm focus:ring-primary-color focus:border-primary-color transition duration-150" placeholder="mínimo 6 caracteres">
+                        </div>
+                        <button id="auth-button" type="submit" class="btn-primary w-full flex justify-center py-3 px-4 border border-transparent rounded-xl shadow-md text-white font-bold text-lg hover:shadow-lg focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-primary-color transition duration-200">
+                            Entrar
+                        </button>
+                    </form>
+                    <div class="mt-6 text-center">
+                        <a href="#" id="auth-toggle-link" class="text-sm font-medium text-primary-color hover:text-indigo-600">
+                            ¿No tienes cuenta? Regístrate
+                        </a>
+                    </div>
+                </div>
+                <div id="message-box" class="opacity-0"></div>
+            </div>
+        </div>
+
+        <!-- PANTALLA PRINCIPAL DE LA APLICACIÓN -->
+        <div id="main-screen" class="flex-grow flex flex-col hidden">
+            <!-- DISPLAY DEL USUARIO Y LOGOUT -->
+            <div class="p-4 bg-gray-50 border-b border-gray-200 flex justify-between items-center">
+                <span id="user-id-display" class="text-xs text-gray-500 truncate">ID de Usuario: ...</span>
+                <button id="logout-btn" class="text-sm text-red-500 hover:text-red-700 font-semibold transition-colors">
+                    Cerrar Sesión
+                </button>
+            </div>
+
+            <!-- LISTA DE NOTAS (Con Notificación Simulada) -->
+            <div id="notes-list" class="flex-grow p-4 overflow-y-auto">
+                <!-- Las notas se cargarán aquí por JavaScript/Firestore -->
+                <p class="text-center text-gray-400 p-8">Cargando notas...</p>
+            </div>
+
+            <!-- ENTRADA DE NUEVA NOTA -->
+            <div class="p-4 border-t-2 border-gray-100 bg-white sticky bottom-0">
+                <div class="flex items-end space-x-2">
+                    <textarea id="note-input" rows="2" placeholder="Escribe tu nota o recordatorio..." 
+                        class="flex-grow p-3 border border-gray-300 rounded-xl resize-none focus:ring-secondary-color focus:border-secondary-color transition duration-150"
+                        style="max-height: 120px;"></textarea>
+                    
+                    <button id="send-note-button" class="btn-primary h-12 w-12 flex-shrink-0 flex items-center justify-center rounded-full shadow-lg">
+                        <!-- Icono de envío (SVG) -->
+                        <svg class="w-6 h-6 text-white" fill="none" stroke="currentColor" viewBox="0 0 24 24" xmlns="http://www.w3.org/2000/svg">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7"></path>
+                        </svg>
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+</body>
+</html>
